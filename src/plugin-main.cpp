@@ -16,6 +16,7 @@ OBS_MODULE_USE_DEFAULT_LOCALE(PLUGIN_NAME, "en-US")
 
 class BilibiliStreamPlugin : public QObject {
 	Q_OBJECT
+	friend void OnStreamingEvent(enum obs_frontend_event, void*);
 public:
 	explicit BilibiliStreamPlugin(QMainWindow *parent);
 	~BilibiliStreamPlugin();
@@ -33,6 +34,77 @@ private:
 	Core::ConfigManager m_config;
 	UI::MenuManager *m_menu;
 };
+
+void SetOBSStreamCredentials(const std::string &server, const std::string &key)
+{
+    char *profile_path = obs_frontend_get_current_profile_path();
+    if (!profile_path) {
+        blog(LOG_ERROR, "[obs-bilibili-plugin] 无法获取当前配置路径");
+        return;
+    }
+
+    std::string service_file = std::string(profile_path) + "/service.json";
+    bfree(profile_path);
+
+    obs_data_t *service_data = obs_data_create_from_json_file(service_file.c_str());
+    if (!service_data) {
+        service_data = obs_data_create();
+        obs_data_set_string(service_data, "type", "rtmp_custom");
+    }
+
+    obs_data_t *settings = obs_data_get_obj(service_data, "settings");
+    if (!settings) {
+        settings = obs_data_create();
+    }
+
+    obs_data_set_string(settings, "server", server.c_str());
+    obs_data_set_string(settings, "key", key.c_str());
+    obs_data_set_bool(settings, "use_auth", false);
+    obs_data_set_bool(settings, "bwtest", false);
+
+    obs_data_set_obj(service_data, "settings", settings);
+
+    if (!obs_data_save_json_safe(service_data, service_file.c_str(), "tmp", "bak")) {
+        blog(LOG_ERROR, "[obs-bilibili-plugin] 保存 service.json 失败");
+        obs_data_release(settings);
+        obs_data_release(service_data);
+        return;
+    }
+
+    obs_data_release(settings);
+    obs_data_release(service_data);
+    blog(LOG_INFO, "[obs-bilibili-plugin] service.json 已更新");
+
+    // 获取当前 Profile 名称和所有 Profile 列表
+    char **profile_names = obs_frontend_get_profiles();
+    const char *current_profile = obs_frontend_get_current_profile();
+    
+    if (profile_names && current_profile) {
+        const char *temp_profile = nullptr;
+        for (int i = 0; profile_names[i] != nullptr; i++) {
+            if (strcmp(profile_names[i], current_profile) != 0) {
+                temp_profile = profile_names[i];
+                break;
+            }
+        }
+        
+        if (temp_profile) {
+            obs_frontend_set_current_profile(temp_profile);
+            obs_frontend_set_current_profile(current_profile);
+            blog(LOG_INFO, "[obs-bilibili-plugin] 通过切换 Profile 触发了配置重载");
+        } else {
+            blog(LOG_WARNING, "[obs-bilibili-plugin] 只有一个 Profile，无法通过切换重载配置，可能需要手动重启 OBS 或重新打开设置窗口");
+        }
+    }
+    
+    // 释放 Profile 列表内存
+    if (profile_names) {
+        for (int i = 0; profile_names[i] != nullptr; i++) {
+            bfree(profile_names[i]);
+        }
+        bfree(profile_names);
+    }
+}
 
 BilibiliStreamPlugin::BilibiliStreamPlugin(QMainWindow *parent)
 	: QObject(nullptr), m_menu(new UI::MenuManager(parent->menuBar(), this))
@@ -130,7 +202,7 @@ void BilibiliStreamPlugin::onStreamToggle()
 			m_menu->actions().streamToggle->setText("开始直播");
 			cfg.streaming = false;
 			m_config.save();
-			UI::DialogFactory::message(QString::fromUtf8("直播已停止"), "消息");
+			obs_frontend_streaming_stop();
 		} else {
 			UI::DialogFactory::message(QString::fromUtf8(message), "消息");
 		}
@@ -144,7 +216,8 @@ void BilibiliStreamPlugin::onStreamToggle()
 			cfg.rtmp_addr = rtmpAddr;
 			cfg.rtmp_code = rtmpCode;
 			m_config.save();
-			UI::DialogFactory::streamStarted((QWidget *)obs_frontend_get_main_window(), rtmpAddr, rtmpCode);
+			SetOBSStreamCredentials(rtmpAddr, rtmpCode);
+            obs_frontend_streaming_start();
 		} else {
 			if (!faceQr.empty()) {
 				UI::DialogFactory::faceAuth((QWidget *)obs_frontend_get_main_window(), faceQr);
@@ -179,6 +252,31 @@ void BilibiliStreamPlugin::onUpdateRoomInfo()
 
 static BilibiliStreamPlugin *plugin = nullptr;
 
+void OnStreamingEvent(enum obs_frontend_event event, void *private_data)
+{
+    auto *plugin = static_cast<BilibiliStreamPlugin*>(private_data);
+    if (!plugin) return;
+
+    if (event == OBS_FRONTEND_EVENT_STREAMING_STOPPING) {
+        auto &cfg = plugin->m_config.config();
+        
+        if (cfg.streaming) {
+            std::string message;
+            if (Bili::BiliApi::stopLive(cfg, message)) {
+                obs_log(LOG_INFO, "[obs-bilibili-plugin] B站直播间已成功关闭");
+            } else {
+                obs_log(LOG_WARNING, "[obs-bilibili-plugin] B站直播间关闭失败: %s", message.c_str());
+            }
+            
+            cfg.streaming = false;
+            plugin->m_config.save();
+			if (plugin->m_menu) {
+                plugin->m_menu->actions().streamToggle->setText("开始直播");
+            }
+        }
+    }
+}
+
 bool obs_module_load(void)
 {
 	Bili::BiliApi::init();
@@ -186,12 +284,16 @@ bool obs_module_load(void)
 	if (!mainWindow)
 		return false;
 	plugin = new BilibiliStreamPlugin(mainWindow);
+
+	obs_frontend_add_event_callback(OnStreamingEvent, plugin);
+	
 	obs_log(LOG_INFO, "插件加载成功");
 	return true;
 }
 
 void obs_module_unload(void)
 {
+    obs_frontend_remove_event_callback(OnStreamingEvent, plugin);
 	Bili::BiliApi::cleanup();
 	delete plugin;
 	plugin = nullptr;
